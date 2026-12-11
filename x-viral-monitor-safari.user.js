@@ -2,6 +2,8 @@
 // @name         X Viral Monitor Safari
 // @namespace    https://github.com/Icy-Cat/x-viral-monitor
 // @version      0.1.24
+// @updateURL    https://raw.githubusercontent.com/DramaInsider/x-viral-monitor-safari/main/x-viral-monitor-safari.user.js
+// @downloadURL  https://raw.githubusercontent.com/DramaInsider/x-viral-monitor-safari/main/x-viral-monitor-safari.user.js
 // @description  Minimal X velocity badges from GraphQL tweet metrics. Safari patched build.
 // @author       IcyCat, Chlience
 // @homepageURL  https://github.com/Icy-Cat/x-viral-monitor
