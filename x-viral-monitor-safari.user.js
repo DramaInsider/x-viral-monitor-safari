@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Viral Monitor Safari
 // @namespace    https://github.com/Icy-Cat/x-viral-monitor
-// @version      0.1.24
+// @version      0.1.25
 // @updateURL    https://raw.githubusercontent.com/DramaInsider/x-viral-monitor-safari/main/x-viral-monitor-safari.user.js
 // @downloadURL  https://raw.githubusercontent.com/DramaInsider/x-viral-monitor-safari/main/x-viral-monitor-safari.user.js
 // @description  Minimal X velocity badges from GraphQL tweet metrics. Safari patched build.
@@ -16,6 +16,9 @@
 // @grant        GM_registerMenuCommand
 // ==/UserScript==
 // Patched 2026-12-11 by Muse: sync desktop userscript v0.1.23 with extension v1.18.19.
+// v0.1.25 (2026-12-12): X CSP now blocks page-context injection, so the GraphQL
+// hook may never see responses. DOM extraction now serves all tweets (not just
+// nested/quoted) whenever GraphQL data is missing; DOM data refreshes after 60s.
 // Fixes: broad GraphQL match (bare /graphql/ path), DOM fallback for tweet data,
 // broad article selector, caret/User-Name fallbacks, reposts use own metrics.
 // Unofficial patched build, not the official release. Original project:
@@ -1477,18 +1480,33 @@ article[data-testid="tweet"].xvm-article-linked {
     return !!article.querySelector?.('a[href*="/status/"], [data-engagement-action], .x-middot-group');
   }
 
+  function parseCountToken(token) {
+    const match = String(token || '').match(/(\d[\d.,\s\u00a0\u202f]*?)\s*(亿|万|K|M|B)?$/i);
+    if (!match) return 0;
+    const suffix = (match[2] || '').toUpperCase();
+    if (suffix) {
+      let value = Number.parseFloat(match[1].replace(/[\s\u00a0\u202f,]/g, '')) || 0;
+      if (suffix === '万') value *= 10000;
+      else if (suffix === '亿') value *= 100000000;
+      else if (suffix === 'K') value *= 1000;
+      else if (suffix === 'M') value *= 1000000;
+      else if (suffix === 'B') value *= 1000000000;
+      return Math.round(value);
+    }
+    return Number.parseInt(match[1].replace(/\D/g, ''), 10) || 0;
+  }
+
   function getTweetDataForArticle(article, tweetId) {
     const cached = tweetDataStore.get(tweetId);
-    if (cached) return cached;
-    const isLegacyTweet = article.getAttribute?.('data-testid') === 'tweet';
-    const isNestedTweet = Boolean(article.parentElement?.closest?.('article[data-testid="tweet"], article'));
-    if (isLegacyTweet && !isNestedTweet) return null;
-
+    // GraphQL data always wins. DOM-derived data is refreshed after 60s so
+    // velocity does not go stale while a tweet stays on screen.
+    if (cached && !(cached.__dom && Date.now() - (cached.__domAt || 0) > 60000)) return cached;
     const own = (selector) => Array.from(article.querySelectorAll(selector))
       .find((node) => node.closest('article[data-testid="tweet"], article') === article);
     const readCount = (element) => {
-      const match = String(element?.getAttribute('aria-label') || '').match(/\d[\d.,\s\u00a0\u202f]*/);
-      return match ? Number.parseInt(match[0].replace(/\D/g, ''), 10) || 0 : 0;
+      const label = String(element?.getAttribute('aria-label') || '');
+      const match = label.match(/\d[\d.,\s\u00a0\u202f]*\s*(?:亿|万|K|M|B)?/i);
+      return match ? parseCountToken(match[0]) : 0;
     };
     const snowflakeToIso = (id) => {
       if (!/^\d{15,20}$/.test(String(id || ''))) return '';
@@ -1509,17 +1527,20 @@ article[data-testid="tweet"].xvm-article-linked {
     });
     const analytics = own(`a[href*="/status/${tweetId}/analytics"]`);
     const createdAt = matchingTime?.getAttribute?.('datetime') || snowflakeToIso(tweetId);
-    if (!createdAt || !analytics) return null;
+    if (!createdAt) return cached || null;
 
     const group = own('[role="group"]');
     const groupLabel = String(group?.getAttribute('aria-label') || '');
     const groupCounts = groupLabel
-      .match(/\d[\d.,\s\u00a0\u202f]*/g)
-      ?.map((value) => Number.parseInt(value.replace(/\D/g, ''), 10) || 0) || [];
-    const bookmarkLabelMatch = groupLabel.match(/(\d[\d.,\s\u00a0\u202f]*)\s*(?:书签|書籤|bookmarks?|ブックマーク|북마크)/i);
+      .match(/\d[\d.,\s\u00a0\u202f]*\s*(?:亿|万|K|M|B)?/gi)
+      ?.map((value) => parseCountToken(value)) || [];
+    const bookmarkLabelMatch = groupLabel.match(/(\d[\d.,\s\u00a0\u202f]*\s*(?:亿|万|K|M|B)?)\s*(?:书签|書籤|bookmarks?|ブックマーク|북마크)/i);
     const bookmarks = bookmarkLabelMatch
-      ? Number.parseInt(bookmarkLabelMatch[1].replace(/\D/g, ''), 10) || 0
+      ? parseCountToken(bookmarkLabelMatch[1])
       : (groupCounts.length >= 5 ? groupCounts[groupCounts.length - 2] : 0);
+    // Views: analytics link aria-label first, action-group label last count as fallback.
+    let views = readCount(analytics);
+    if (!views && groupCounts.length >= 5) views = groupCounts[groupCounts.length - 1];
     const statusLink = own(`a[href*="/status/${tweetId}"]`);
     const screenName = statusLink?.getAttribute('href')?.match(/(?:^|\/\/[^/]+)\/([^/]+)\/status\//)?.[1] || '';
     const likeEl = own('button[data-testid="like"], button[data-testid="unlike"]')
@@ -1531,7 +1552,7 @@ article[data-testid="tweet"].xvm-article-linked {
     const textEl = own('[data-testid="tweetText"]') || own('div[dir="auto"][lang]');
     const data = {
       id: tweetId,
-      views: readCount(analytics),
+      views,
       likes: readCount(likeEl),
       retweets: readCount(retweetEl),
       replies: readCount(replyEl),
@@ -1540,8 +1561,10 @@ article[data-testid="tweet"].xvm-article-linked {
       text: textEl?.textContent || '',
       authorName: '',
       authorScreenName: screenName,
+      __dom: true,
+      __domAt: Date.now(),
     };
-    if (!data.views || !data.createdAt) return null;
+    if (!data.views || !data.createdAt) return cached || null;
     tweetDataStore.set(tweetId, data);
     return data;
   }
