@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Viral Monitor Safari
 // @namespace    https://github.com/Icy-Cat/x-viral-monitor
-// @version      0.1.25
+// @version      0.1.31
 // @updateURL    https://raw.githubusercontent.com/DramaInsider/x-viral-monitor-safari/main/x-viral-monitor-safari.user.js
 // @downloadURL  https://raw.githubusercontent.com/DramaInsider/x-viral-monitor-safari/main/x-viral-monitor-safari.user.js
 // @description  Minimal X velocity badges from GraphQL tweet metrics. Safari patched build.
@@ -14,8 +14,14 @@
 // @sandbox      JavaScript
 // @grant        unsafeWindow
 // @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      api.fxtwitter.com
 // ==/UserScript==
 // Patched 2026-12-11 by Muse: sync desktop userscript v0.1.23 with extension v1.18.19.
+// v0.1.26 (2026-12-15): views extraction hardened (analytics text, aria-labels
+// mentioning views, visible action-bar counts, group-label with 4+ counts);
+// leaderboard shows an empty state instead of hiding, so a dead extraction
+// is visible instead of looking like the script never ran.
 // v0.1.25 (2026-12-12): X CSP now blocks page-context injection, so the GraphQL
 // hook may never see responses. DOM extraction now serves all tweets (not just
 // nested/quoted) whenever GraphQL data is missing; DOM data refreshes after 60s.
@@ -47,6 +53,58 @@
 
   const GRAPHQL_RE = /\/(?:i\/api\/)?graphql\//;
   const tweetDataStore = new Map();
+  // 2026-12-15: X removed views from the timeline DOM. Fall back to the
+  // fxtwitter mirror (CORS-open) for real view counts, throttled + cached.
+  const fxPending = new Set();
+  const fxFetchedAt = new Map();
+  function fetchTweetFromFx(id) {
+    if (!id || fxPending.has(id)) return;
+    if (Date.now() - (fxFetchedAt.get(id) || 0) < 60000) return;
+    if (fxPending.size >= 4) return;
+    fxPending.add(id);
+    fxFetchedAt.set(id, Date.now());
+    const fxFetch = () => {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        return new Promise((resolve) => {
+          GM_xmlhttpRequest({
+            method: 'GET',
+            url: 'https://api.fxtwitter.com/2/status/' + id,
+            onload: (res) => { try { resolve(JSON.parse(res.responseText)); } catch { resolve(null); } },
+            onerror: () => resolve(null),
+            ontimeout: () => resolve(null),
+            timeout: 10000,
+          });
+        });
+      }
+      return fetch('https://api.fxtwitter.com/2/status/' + id)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+    };
+    fxFetch()
+      .then((d) => {
+        const t = d && (d.status || d.tweet || (Array.isArray(d.results) ? d.results[0] : null));
+        if (t && t.views) {
+          tweetDataStore.set(id, {
+            id,
+            views: t.views || 0,
+            likes: t.likes || 0,
+            retweets: t.reposts || t.retweets || 0,
+            replies: t.replies || 0,
+            bookmarks: t.bookmarks || 0,
+            createdAt: t.created_timestamp ? new Date(t.created_timestamp * 1000).toISOString() : (t.created_at || ''),
+            text: t.text || '',
+            authorName: t.author?.name || '',
+            authorScreenName: t.author?.screen_name || '',
+            __dom: true,
+            __domAt: Date.now(),
+          });
+          scheduleRender();
+        }
+      })
+      .catch(() => {})
+      .finally(() => fxPending.delete(id));
+  }
+
   const velocityThresholds = { trending: 1000, viral: 10000 };
   const DEFAULT_COLUMNS = [
     { id: 'rank', visible: true },
@@ -1538,9 +1596,23 @@ article[data-testid="tweet"].xvm-article-linked {
     const bookmarks = bookmarkLabelMatch
       ? parseCountToken(bookmarkLabelMatch[1])
       : (groupCounts.length >= 5 ? groupCounts[groupCounts.length - 2] : 0);
-    // Views: analytics link aria-label first, action-group label last count as fallback.
+    // Views: analytics link aria-label first, then its visible text, then any
+    // aria-label mentioning views, then action-group label last count.
     let views = readCount(analytics);
-    if (!views && groupCounts.length >= 5) views = groupCounts[groupCounts.length - 1];
+    if (!views && analytics) {
+      const m = String(analytics.textContent || '').match(/\d[\d.,\s\u00a0\u202f]*\s*(?:亿|万|K|M|B)?/i);
+      if (m) views = parseCountToken(m[0]);
+    }
+    if (!views) {
+      const labelled = Array.from(article.querySelectorAll('[aria-label]'))
+        .filter((node) => node.closest('article[data-testid="tweet"], article') === article)
+        .map((node) => String(node.getAttribute('aria-label') || ''))
+        .find((label) => /(?:views?|次观看|觀看|回表示|조회)/i.test(label));
+      const m = labelled?.match(/(\d[\d.,\s\u00a0\u202f]*\s*(?:亿|万|K|M|B)?)\s*(?:views?|次观看|觀看|回表示|조회)/i)
+        || labelled?.match(/\d[\d.,\s\u00a0\u202f]*\s*(?:亿|万|K|M|B)?/i);
+      if (m) views = parseCountToken(m[1] || m[0]);
+    }
+    if (!views && groupCounts.length >= 4) views = groupCounts[groupCounts.length - 1];
     const statusLink = own(`a[href*="/status/${tweetId}"]`);
     const screenName = statusLink?.getAttribute('href')?.match(/(?:^|\/\/[^/]+)\/([^/]+)\/status\//)?.[1] || '';
     const likeEl = own('button[data-testid="like"], button[data-testid="unlike"]')
@@ -1550,13 +1622,30 @@ article[data-testid="tweet"].xvm-article-linked {
     const replyEl = own('button[data-testid="reply"]')
       || own('[data-engagement-action="reply"] button');
     const textEl = own('[data-testid="tweetText"]') || own('div[dir="auto"][lang]');
+    // 2026-12-15 X removed data-testid/time/analytics markers; counts now
+    // live in per-button aria-labels like "1 条回复。回复".
+    const labelCount = (re) => {
+      const labels = Array.from(article.querySelectorAll('[aria-label]'))
+        .filter((node) => node.closest('article') === article)
+        .map((node) => String(node.getAttribute('aria-label') || ''));
+      for (const label of labels) {
+        const m = label.match(new RegExp('(\\d[\\d.,\\s\\u00a0\\u202f]*\\s*(?:亿|万|K|M|B)?)\\s*(?:' + re + ')', 'i'));
+        if (m) return parseCountToken(m[1]);
+      }
+      return 0;
+    };
+    if (!views) views = labelCount('次观看|次查看|次浏览|views?|回表示|조회');
+    const likesByLabel = labelCount('次点赞|likes?|いいね|좋아요');
+    const retweetsByLabel = labelCount('次转帖|次转发|reposts?|retweets?|リポスト|리트윗');
+    const repliesByLabel = labelCount('条回复|replies|返信|답글');
+    const bookmarksByLabel = labelCount('次书签|bookmarks?|ブックマーク|북마크');
     const data = {
       id: tweetId,
       views,
-      likes: readCount(likeEl),
-      retweets: readCount(retweetEl),
-      replies: readCount(replyEl),
-      bookmarks,
+      likes: readCount(likeEl) || likesByLabel,
+      retweets: readCount(retweetEl) || retweetsByLabel,
+      replies: readCount(replyEl) || repliesByLabel,
+      bookmarks: bookmarks || bookmarksByLabel,
       createdAt,
       text: textEl?.textContent || '',
       authorName: '',
@@ -1564,7 +1653,7 @@ article[data-testid="tweet"].xvm-article-linked {
       __dom: true,
       __domAt: Date.now(),
     };
-    if (!data.views || !data.createdAt) return cached || null;
+    if (!data.views || !data.createdAt) { fetchTweetFromFx(tweetId); return cached || null; }
     tweetDataStore.set(tweetId, data);
     return data;
   }
@@ -1767,8 +1856,8 @@ article[data-testid="tweet"].xvm-article-linked {
     const count = el.querySelector('.xvm-lb-count');
     installLeaderboardListClick(list);
     if (!items.length) {
-      el.style.display = 'none';
-      list.innerHTML = '';
+      el.style.display = 'block';
+      list.innerHTML = '<li class="xvm-lb-item" style="padding:8px 10px;font-size:12px;color:#6e5b4d">已运行，暂未读到推文数据，滚动或刷新试试</li>';
       count.textContent = '0';
       leaderboardHtml = '';
       clearLink();
