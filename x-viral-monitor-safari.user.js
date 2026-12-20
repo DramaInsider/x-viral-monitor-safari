@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Viral Monitor Safari
 // @namespace    https://github.com/Icy-Cat/x-viral-monitor
-// @version      0.1.31
+// @version      0.1.32
 // @updateURL    https://raw.githubusercontent.com/DramaInsider/x-viral-monitor-safari/main/x-viral-monitor-safari.user.js
 // @downloadURL  https://raw.githubusercontent.com/DramaInsider/x-viral-monitor-safari/main/x-viral-monitor-safari.user.js
 // @description  Minimal X velocity badges from GraphQL tweet metrics. Safari patched build.
@@ -1653,6 +1653,10 @@ article[data-testid="tweet"].xvm-article-linked {
       __dom: true,
       __domAt: Date.now(),
     };
+    // 2026-12-20: DOM fallback can mis-parse a stray small count as views
+    // (pinned post showed views=2 with 287 replies). Views below the
+    // engagement counts are impossible; drop them and use the fx mirror.
+    if (data.views && data.views < Math.max(data.replies, data.likes, data.retweets)) data.views = 0;
     if (!data.views || !data.createdAt) { fetchTweetFromFx(tweetId); return cached || null; }
     tweetDataStore.set(tweetId, data);
     return data;
